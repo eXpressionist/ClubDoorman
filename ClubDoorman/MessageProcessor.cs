@@ -33,8 +33,7 @@ internal sealed record AdminForwardFallbackMessage(
 internal class MessageProcessor
 {
     private static readonly TimeSpan EmojiOnlyCheckWait = TimeSpan.FromSeconds(30);
-    private const string EmojiOnlyCheckPrompt =
-        "Антиспам, у вас одни эмоджи в сообщении. Докажите что вы не бот. |Only emoji. Prove you're not a bot!|";
+    private const string EmojiOnlyCheckPrompt = "Антиспам, у вас одни эмоджи в сообщении. Докажите что вы не бот.";
     private const string EmojiOnlyTimeoutReason = "В сообщении только эмоджи, пользователь не подтвердил что он не бот";
     private const string RareTypographyNote =
         "99% людей не пользуются этой типографикой, возможно текст был сгенерирован LLM, или это цитата из печатного/журналистского издания";
@@ -346,7 +345,7 @@ internal class MessageProcessor
         using var logScopeName = _logger.BeginScope("User {Usr}", Utils.FullName(user));
         _recentMessagesStorage.Add(user.Id, chat.Id, message);
 
-        var contentResult = await CheckMessageContent(message, user, rawText ?? "", text, expandedText, chat, admChat, stoppingToken);
+        var contentResult = await CheckMessageContent(message, user, rawText ?? "", text, expandedText, chat, stoppingToken);
         if (contentResult == CheckResult.NoMoreAction)
             return;
 
@@ -382,7 +381,6 @@ internal class MessageProcessor
         string text,
         string expandedText,
         Chat chat,
-        long admChat,
         CancellationToken stoppingToken
     )
     {
@@ -792,7 +790,12 @@ internal class MessageProcessor
         bool confirmed;
         try
         {
-            confirmed = await _captchaManager.ChallengeInChat(message, EmojiOnlyCheckPrompt, EmojiOnlyCheckWait, stoppingToken);
+            confirmed = await _captchaManager.ChallengeInChat(
+                message,
+                EmojiOnlyCheckPrompt + Captcha.EmojiOnlyPromptSuffix,
+                EmojiOnlyCheckWait,
+                stoppingToken
+            );
         }
         catch (Exception e) when (e is not OperationCanceledException)
         {

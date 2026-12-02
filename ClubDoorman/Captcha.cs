@@ -2,6 +2,8 @@ namespace ClubDoorman;
 
 public static class Captcha
 {
+    internal const string EmojiOnlyPromptSuffix = " |Only emoji. Prove you're not a bot!|";
+
     public static readonly List<(string Emoji, string Description)> CaptchaList =
     [
         ("\ud83e\udd84", "единорог | unicorn"),

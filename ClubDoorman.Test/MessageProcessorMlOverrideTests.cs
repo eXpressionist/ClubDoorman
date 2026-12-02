@@ -20,88 +20,11 @@ using User = Telegram.Bot.Types.User;
 namespace ClubDoorman.Test;
 
 [NonParallelizable]
-public sealed class MessageProcessorMlOverrideTests
+public sealed partial class MessageProcessorMlOverrideTests
 {
     private const long PaidChat = -1001234567890;
     private const long FreeChat = -1009876543210;
     private const long AdminChat = -1001111111111;
-
-    [TestCase(false, null, false, true)]
-    [TestCase(false, null, true, false)]
-    [TestCase(true, null, false, false)]
-    [TestCase(true, "", false, false)]
-    [TestCase(true, "-1001234567890", false, true)]
-    [TestCase(true, "-1009876543210, -1001234567890", false, true)]
-    [TestCase(true, "-1009876543210", false, false)]
-    [TestCase(true, "-1001234567890", true, false)]
-    public async Task JoinUpdate_RespectsDiscussionCaptchaSettings(
-        bool isDiscussionChat,
-        string? enabledChats,
-        bool captchaDisabled,
-        bool expectedCaptcha
-    )
-    {
-        await using var fixture = await Fixture.Create(
-            score: -1f,
-            llmProbability: 0.0,
-            llmAvailable: false,
-            captchaDiscussionEnabledChats: enabledChats,
-            captchaDisabledChats: captchaDisabled ? PaidChat.ToString() : null,
-            linkedChatId: isDiscussionChat ? -1002222222222 : null
-        );
-
-        await fixture.Join(PaidChat);
-
-        var messages = fixture.Requests.Where(x => x.Method == "sendMessage").ToArray();
-        using (Assert.EnterMultipleScope())
-        {
-            Assert.That(messages, Has.Length.EqualTo(expectedCaptcha ? 1 : 0));
-            Assert.That(fixture.IsCaptchaNeeded(PaidChat), Is.EqualTo(expectedCaptcha));
-        }
-        if (!expectedCaptcha)
-            return;
-
-        using var request = JsonDocument.Parse(messages.Single().Body);
-        var body = request.RootElement;
-        var text = body.GetProperty("text").GetString()!;
-        using (Assert.EnterMultipleScope())
-        {
-            Assert.That(body.GetProperty("chat_id").GetInt64(), Is.EqualTo(PaidChat));
-            Assert.That(body.GetProperty("ephemeral_message_parameters").GetProperty("receiver_user_id").GetInt64(), Is.EqualTo(42));
-            Assert.That(text, Does.Contain("Антиспам"));
-        }
-
-        var correctAnswer = Captcha.CaptchaList.FindIndex(x => text.Contains(x.Description, StringComparison.Ordinal));
-        var callbackData = body.GetProperty("reply_markup")
-            .GetProperty("inline_keyboard")
-            .EnumerateArray()
-            .SelectMany(row => row.EnumerateArray())
-            .Select(button => button.GetProperty("callback_data").GetString()!)
-            .Single(data => CaptchaManager.ParseCaptchaCallback(data)?.Chosen == correctAnswer);
-        await fixture.AnswerCaptcha(PaidChat, callbackData);
-
-        Assert.That(fixture.IsCaptchaNeeded(PaidChat), Is.False);
-    }
-
-    [Test]
-    public async Task JoinUpdate_ApprovedUserSkipsCaptchaEvenWhenEnabledForDiscussionChat()
-    {
-        await using var fixture = await Fixture.Create(
-            score: -1f,
-            llmProbability: 0.0,
-            llmAvailable: false,
-            captchaDiscussionEnabledChats: PaidChat.ToString(),
-            linkedChatId: -1002222222222
-        );
-
-        await fixture.Join(PaidChat, approved: true);
-
-        using (Assert.EnterMultipleScope())
-        {
-            Assert.That(fixture.Requests.Where(x => x.Method == "sendMessage"), Is.Empty);
-            Assert.That(fixture.IsCaptchaNeeded(PaidChat), Is.False);
-        }
-    }
 
     [TestCase(PaidChat, "Hi")]
     [TestCase(FreeChat, "Hi")]
@@ -879,7 +802,7 @@ public sealed class MessageProcessorMlOverrideTests
         }
     }
 
-    private sealed class Fixture : IAsyncDisposable
+    private sealed partial class Fixture : IAsyncDisposable
     {
         private readonly Dictionary<string, string?> _previousEnvironment;
         private readonly SqliteConnection _db;
@@ -949,11 +872,9 @@ public sealed class MessageProcessorMlOverrideTests
             bool lowConfidenceHamForward = false,
             bool modelsEnabled = true,
             bool failForwardAfterDeletion = false,
+            JoinCaptchaSettings? joinCaptcha = null,
             bool? predictedSpam = null,
-            string? forwardError = null,
-            string? captchaDiscussionEnabledChats = null,
-            string? captchaDisabledChats = null,
-            long? linkedChatId = null
+            string? forwardError = null
         )
         {
             var values = new Dictionary<string, string?>
@@ -970,8 +891,8 @@ public sealed class MessageProcessorMlOverrideTests
                 ["DOORMAN_CHANNEL_MARKETOLOGY_EXCLUSION"] = null,
                 ["DOORMAN_LOW_CONFIDENCE_HAM_ENABLE"] = lowConfidenceHamForward ? "true" : null,
                 ["DOORMAN_APPROVED_ML_SPAM_CHECK_DISABLE"] = null,
-                ["DOORMAN_CAPTCHA_DISCUSSION_ENABLE"] = captchaDiscussionEnabledChats,
-                ["DOORMAN_CAPTCHA_DISABLE"] = captchaDisabledChats,
+                ["DOORMAN_CAPTCHA_DISCUSSION_ENABLE"] = joinCaptcha?.EnabledChats,
+                ["DOORMAN_CAPTCHA_DISABLE"] = joinCaptcha?.DisabledChats,
                 ["DOORMAN_WELCOME_CHAT_ID"] = null,
             };
             var previousEnvironment = values.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
@@ -991,6 +912,8 @@ public sealed class MessageProcessorMlOverrideTests
                         var method = request.RequestUri!.Segments.Last();
                         var body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(ct);
                         requests.Enqueue((method, body));
+                        if (method == "getChat" && joinCaptcha?.LinkedChatId is { } linkedChatId)
+                            return TelegramResponse(method, linkedChatId);
                         if (failForwardAfterDeletion && method == "forwardMessage" && requests.Any(x => x.Method == "deleteMessage"))
                             forwardError ??= "Bad Request: message to forward not found";
                         if (forwardError != null && method == "forwardMessage")
@@ -1006,7 +929,7 @@ public sealed class MessageProcessorMlOverrideTests
                             response.StatusCode = HttpStatusCode.BadRequest;
                             return response;
                         }
-                        return TelegramResponse(method, linkedChatId);
+                        return TelegramResponse(method);
                     }
                 )
             );
@@ -1168,79 +1091,10 @@ public sealed class MessageProcessorMlOverrideTests
                 (Task<CheckResult>)
                     method.Invoke(
                         processor,
-                        [
-                            message,
-                            _user,
-                            message.Text!,
-                            message.Text!,
-                            message.Text!,
-                            message.Chat,
-                            _services.GetRequiredService<Config>().GetAdminChat(chatId),
-                            CancellationToken.None,
-                        ]
+                        [message, _user, message.Text!, message.Text!, message.Text!, message.Chat, CancellationToken.None]
                     )!;
             return await result;
         }
-
-        public bool IsCaptchaNeeded(long chatId) => _services.GetRequiredService<CaptchaManager>().IsCaptchaNeeded(chatId, _user);
-
-        public async Task Join(long chatId, bool approved = false)
-        {
-            await _services.GetRequiredService<HybridCache>().SetAsync($"user:banned:{_user.Id}", false);
-            if (approved)
-                await _services.GetRequiredService<UserManager>().Approve(_user.Id);
-
-            using var stopping = new CancellationTokenSource();
-            try
-            {
-                await _services
-                    .GetRequiredService<MessageProcessor>()
-                    .HandleUpdate(
-                        new Update
-                        {
-                            ChatMember = new ChatMemberUpdated
-                            {
-                                Chat = new Chat
-                                {
-                                    Id = chatId,
-                                    Type = ChatType.Supergroup,
-                                    Title = "Joined chat",
-                                },
-                                From = _user,
-                                Date = DateTime.UtcNow,
-                                OldChatMember = new ChatMemberLeft { User = _user },
-                                NewChatMember = new ChatMemberMember { User = _user },
-                            },
-                        },
-                        stopping.Token
-                    );
-            }
-            finally
-            {
-                await stopping.CancelAsync();
-            }
-        }
-
-        public Task AnswerCaptcha(long chatId, string callbackData) =>
-            _services
-                .GetRequiredService<MessageProcessor>()
-                .HandleUpdate(
-                    new Update
-                    {
-                        CallbackQuery = new CallbackQuery
-                        {
-                            Id = "captcha-answer",
-                            From = _user,
-                            Data = callbackData,
-                            Message = new Message
-                            {
-                                Id = 124,
-                                Chat = new Chat { Id = chatId, Type = ChatType.Supergroup },
-                            },
-                        },
-                    },
-                    CancellationToken.None
-                );
 
         public async Task CheckTextUpdate(long chatId, string text)
         {
@@ -1404,7 +1258,7 @@ public sealed class MessageProcessorMlOverrideTests
                 respond(request, cancellationToken);
         }
 
-        private static HttpResponseMessage TelegramResponse(string method, long? linkedChatId) =>
+        private static HttpResponseMessage TelegramResponse(string method, long? linkedChatId = null) =>
             method switch
             {
                 "getMe" => JsonResponse(

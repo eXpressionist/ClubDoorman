@@ -7,7 +7,9 @@
   Версия SDK берётся из `ClubDoorman/ClubDoorman.csproj`, поэтому переход `main` на новую .NET подхватывается автоматически.
 - `docker-compose.yml.example` — общий compose из `main`.
 - `docker-compose.side.yml` — override с образом форка, каталогом данных и дополнительными переменными.
+- `.env.sample` — общие настройки из `main`. Примеры дополнительных переменных собраны в `.env.side.sample`.
 - `ClubDoorman/CaptchaManager.Welcome.cs` — текст приветствия после капчи.
+- `ClubDoorman.Test/MessageProcessorMlOverrideTests.JoinCaptcha.cs` — сценарии капчи при входе в привязанный к каналу чат.
 
 ## Развёртывание
 
@@ -18,7 +20,7 @@ docker compose --env-file .env -f docker-compose.yml.example -f docker-compose.s
 docker compose --env-file .env -f docker-compose.yml.example -f docker-compose.side.yml up -d
 ```
 
-Дополнительные настройки `side`:
+В `.env` можно добавить нужные переменные из `.env.side.sample`, подставив ID своих чатов.
 
 | Переменная | Назначение |
 | --- | --- |
@@ -47,6 +49,4 @@ git fetch upstream
 git merge upstream/main
 ```
 
-Для `main` на коммите `549708e` обычное слияние проверено без специальных настроек Git.
-Будущие изменения одной и той же логики в обеих ветках всё ещё могут потребовать разрешения конфликтов.
-Правила «всегда брать side» не используются: они могли бы незаметно отбрасывать обновления `main`.
+При изменении капчи в обеих ветках проверьте отдельно капчу при входе, при сообщении только из эмодзи и при отправке подозрительного стикера.
