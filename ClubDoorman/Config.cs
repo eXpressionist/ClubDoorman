@@ -24,6 +24,7 @@ internal partial class Config
         MarketologsChats = GetChatsFromEnv("DOORMAN_CHANNEL_MARKETOLOGY_EXCLUSION");
         CaptchaDisabledChats = GetChatsFromEnv("DOORMAN_CAPTCHA_DISABLE");
         FreeLlmDisabledChats = GetChatsFromEnv("DOORMAN_FREE_LLM_DISABLE");
+        DatasetReviewDisabledChats = GetChatsFromEnv("DOORMAN_DATASET_REVIEW_DISABLE");
         StatisticsFallbackAdminChats = GetChatsFromEnv("DOORMAN_STATISTICS_FALLBACK_ADMIN_CHATS");
     }
 
@@ -55,11 +56,12 @@ internal partial class Config
     public FrozenSet<long> MarketologsChats { get; }
     public FrozenSet<long> CaptchaDisabledChats { get; }
     public FrozenSet<long> FreeLlmDisabledChats { get; }
+    public FrozenSet<long> DatasetReviewDisabledChats { get; }
     public FrozenSet<long> StatisticsFallbackAdminChats { get; }
 
     public bool NonFreeChat(long chatId) => MultiAdminChatMap.Count == 0 || MultiAdminChatMap.ContainsKey(chatId);
 
-    // Paid moderation only; background dataset consensus uses Luna and Jev in all chats.
+    // Paid moderation only; background dataset consensus uses Luna and Jev in all chats except DatasetReviewDisabledChats.
     public bool LlmEnabled(long chatId) => OpenRouterApi != null && NonFreeChat(chatId);
 
     // ...they get their own endpoint instead, if there is one: slow, dumb, and allowed to warn but never to ban
