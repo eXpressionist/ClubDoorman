@@ -9,8 +9,9 @@
 - `docker-compose.side.yml` — override с образом форка, каталогом данных и дополнительными переменными.
 - `scripts/backup-data.py` — ручной бэкап каталога данных.
 - `.env.sample` — общие настройки из `main`. Примеры дополнительных переменных собраны в `.env.side.sample`.
+- `ClubDoorman/Config.Side.cs` — чтение дополнительных переменных из окружения.
 - `ClubDoorman/CaptchaManager.Welcome.cs` — текст приветствия после капчи.
-- `ClubDoorman.Test/MessageProcessorMlOverrideTests.JoinCaptcha.cs` — сценарии капчи при входе в привязанный к каналу чат.
+- `ClubDoorman.Test/MessageProcessorMlOverrideTests.JoinCaptcha.cs` — сценарии капчи при входе и их настройки окружения.
 
 ## Развёртывание
 

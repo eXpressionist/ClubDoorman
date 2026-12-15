@@ -5,7 +5,7 @@ using Telegram.Bot;
 
 namespace ClubDoorman;
 
-internal class Config
+internal partial class Config
 {
     private readonly HybridCache _hybridCache;
     private readonly ITelegramBotClient _bot;
@@ -16,15 +16,14 @@ internal class Config
         _hybridCache = hybridCache;
         _bot = new TelegramBotClient(BotApi);
         _logger = logger;
+        LoadSideSettings();
         MultiAdminChatMap = new Dictionary<long, long>().ToFrozenDictionary();
         _ = InitMultiAdminChatMap();
         ChannelsCheckExclusionChats = GetChatsFromEnv("DOORMAN_CHANNEL_AUTOBAN_EXCLUSION");
         EmojiCheckDisabledChats = GetChatsFromEnv("DOORMAN_CHANNELS_EMOJI_DISABLE");
         MarketologsChats = GetChatsFromEnv("DOORMAN_CHANNEL_MARKETOLOGY_EXCLUSION");
         CaptchaDisabledChats = GetChatsFromEnv("DOORMAN_CAPTCHA_DISABLE");
-        CaptchaDiscussionEnabledChats = GetChatsFromEnv("DOORMAN_CAPTCHA_DISCUSSION_ENABLE");
         FreeLlmDisabledChats = GetChatsFromEnv("DOORMAN_FREE_LLM_DISABLE");
-        IgnoreReportChannels = GetChatsFromEnv("DOORMAN_CHANNELS_IGNORE_REPORT");
         StatisticsFallbackAdminChats = GetChatsFromEnv("DOORMAN_STATISTICS_FALLBACK_ADMIN_CHATS");
     }
 
@@ -55,8 +54,6 @@ internal class Config
     public FrozenSet<long> EmojiCheckDisabledChats { get; }
     public FrozenSet<long> MarketologsChats { get; }
     public FrozenSet<long> CaptchaDisabledChats { get; }
-    public FrozenSet<long> CaptchaDiscussionEnabledChats { get; }
-    public FrozenSet<long> IgnoreReportChannels { get; }
     public FrozenSet<long> FreeLlmDisabledChats { get; }
     public FrozenSet<long> StatisticsFallbackAdminChats { get; }
 
@@ -150,9 +147,6 @@ internal class Config
 
     public string? ClubServiceToken { get; } = Environment.GetEnvironmentVariable("DOORMAN_CLUB_SERVICE_TOKEN");
     public string ClubUrl { get; } = GetClubUrlOrDefault();
-
-    public long? WelcomeChatId { get; } =
-        long.TryParse(Environment.GetEnvironmentVariable("DOORMAN_WELCOME_CHAT_ID"), out var chatId) ? chatId : null;
 
     private static bool GetEnvironmentBool(string envName)
     {

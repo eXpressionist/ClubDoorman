@@ -939,7 +939,8 @@ public sealed partial class MessageProcessorMlOverrideTests
             bool lowConfidenceHamForward = false,
             bool modelsEnabled = true,
             bool failForwardAfterDeletion = false,
-            JoinCaptchaSettings? joinCaptcha = null,
+            IReadOnlyDictionary<string, string?>? environmentOverrides = null,
+            Func<string, HttpResponseMessage?>? telegramResponseOverride = null,
             bool? predictedSpam = null,
             string? forwardError = null,
             string? stickerSetTitle = null
@@ -959,10 +960,13 @@ public sealed partial class MessageProcessorMlOverrideTests
                 ["DOORMAN_CHANNEL_MARKETOLOGY_EXCLUSION"] = null,
                 ["DOORMAN_LOW_CONFIDENCE_HAM_ENABLE"] = lowConfidenceHamForward ? "true" : null,
                 ["DOORMAN_APPROVED_ML_SPAM_CHECK_DISABLE"] = null,
-                ["DOORMAN_CAPTCHA_DISCUSSION_ENABLE"] = joinCaptcha?.EnabledChats,
-                ["DOORMAN_CAPTCHA_DISABLE"] = joinCaptcha?.DisabledChats,
-                ["DOORMAN_WELCOME_CHAT_ID"] = null,
             };
+            if (environmentOverrides is not null)
+            {
+                foreach (var (key, value) in environmentOverrides)
+                    values[key] = value;
+            }
+
             var previousEnvironment = values.Keys.ToDictionary(key => key, Environment.GetEnvironmentVariable);
             foreach (var (key, value) in values)
                 Environment.SetEnvironmentVariable(key, value);
@@ -980,8 +984,8 @@ public sealed partial class MessageProcessorMlOverrideTests
                         var method = request.RequestUri!.Segments.Last();
                         var body = request.Content == null ? "" : await request.Content.ReadAsStringAsync(ct);
                         requests.Enqueue((method, body));
-                        if (method == "getChat" && joinCaptcha?.LinkedChatId is { } linkedChatId)
-                            return TelegramResponse(method, linkedChatId);
+                        if (telegramResponseOverride?.Invoke(method) is { } customResponse)
+                            return customResponse;
                         if (failForwardAfterDeletion && method == "forwardMessage" && requests.Any(x => x.Method == "deleteMessage"))
                             forwardError ??= "Bad Request: message to forward not found";
                         if (forwardError != null && method == "forwardMessage")
@@ -1428,7 +1432,7 @@ public sealed partial class MessageProcessorMlOverrideTests
                 respond(request, cancellationToken);
         }
 
-        private static HttpResponseMessage TelegramResponse(string method, long? linkedChatId = null) =>
+        private static HttpResponseMessage TelegramResponse(string method) =>
             method switch
             {
                 "getMe" => JsonResponse(
@@ -1453,7 +1457,6 @@ public sealed partial class MessageProcessorMlOverrideTests
                             type = "supergroup",
                             title = "Paid",
                             description = "test chat",
-                            linked_chat_id = linkedChatId,
                         },
                     }
                 ),

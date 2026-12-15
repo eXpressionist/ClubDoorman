@@ -23,15 +23,10 @@ public sealed partial class MessageProcessorMlOverrideTests
         bool expectedCaptcha
     )
     {
-        await using var fixture = await Fixture.Create(
-            score: -1f,
-            llmProbability: 0.0,
-            llmAvailable: false,
-            joinCaptcha: new JoinCaptchaSettings(
-                EnabledChats: enabledChats,
-                DisabledChats: captchaDisabled ? PaidChat.ToString() : null,
-                LinkedChatId: isDiscussionChat ? -1002222222222 : null
-            )
+        await using var fixture = await Fixture.CreateForJoinCaptcha(
+            enabledChats,
+            disabledChats: captchaDisabled ? PaidChat.ToString() : null,
+            linkedChatId: isDiscussionChat ? -1002222222222 : null
         );
 
         await fixture.Join(PaidChat);
@@ -70,11 +65,10 @@ public sealed partial class MessageProcessorMlOverrideTests
     [Test]
     public async Task JoinUpdate_ApprovedUserSkipsCaptchaEvenWhenEnabledForDiscussionChat()
     {
-        await using var fixture = await Fixture.Create(
-            score: -1f,
-            llmProbability: 0.0,
-            llmAvailable: false,
-            joinCaptcha: new JoinCaptchaSettings(EnabledChats: PaidChat.ToString(), DisabledChats: null, LinkedChatId: -1002222222222)
+        await using var fixture = await Fixture.CreateForJoinCaptcha(
+            enabledChats: PaidChat.ToString(),
+            disabledChats: null,
+            linkedChatId: -1002222222222
         );
 
         await fixture.Join(PaidChat, approved: true);
@@ -86,10 +80,37 @@ public sealed partial class MessageProcessorMlOverrideTests
         }
     }
 
-    private sealed record JoinCaptchaSettings(string? EnabledChats, string? DisabledChats, long? LinkedChatId);
-
     private sealed partial class Fixture
     {
+        public static Task<Fixture> CreateForJoinCaptcha(string? enabledChats, string? disabledChats, long? linkedChatId) =>
+            Create(
+                score: -1f,
+                llmProbability: 0.0,
+                llmAvailable: false,
+                environmentOverrides: new Dictionary<string, string?>
+                {
+                    ["DOORMAN_CAPTCHA_DISCUSSION_ENABLE"] = enabledChats,
+                    ["DOORMAN_CAPTCHA_DISABLE"] = disabledChats,
+                    ["DOORMAN_WELCOME_CHAT_ID"] = null,
+                },
+                telegramResponseOverride: method =>
+                    method == "getChat" && linkedChatId is { } channelId
+                        ? JsonResponse(
+                            new
+                            {
+                                ok = true,
+                                result = new
+                                {
+                                    id = PaidChat,
+                                    type = "supergroup",
+                                    title = "Joined chat",
+                                    linked_chat_id = channelId,
+                                },
+                            }
+                        )
+                        : null
+            );
+
         public bool IsCaptchaNeeded(long chatId) => _services.GetRequiredService<CaptchaManager>().IsCaptchaNeeded(chatId, _user);
 
         public async Task Join(long chatId, bool approved = false)
