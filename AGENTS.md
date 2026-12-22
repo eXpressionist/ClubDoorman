@@ -9,6 +9,10 @@ Single short lowercase line, imperative/descriptive (e.g. `nag for delete rights
 `ClubDoorman/MessageProcessor.cs` is ~1700 lines: `grep -n` a symbol below and read only that method.
 
 - Moderation pipeline: `MessageProcessor.HandleUpdate` routes reactions, callbacks, joins and admin-chat messages; `CheckMessageContent` runs filters, the ML classifier and the LLM on each message.
+- Penalty points (баллы, теневой режим): `MessageScore.From` scores the message text, `ScoreThresholds` maps points to a verdict per chat kind, and `MessageProcessor.LogScore` logs "Message scored" next to the verdict that was applied; the points decide nothing yet.
+  The profile is judged by its own rules in `MessageProcessor.CheckBioAndProfile` and never adds to or discounts the message points; the strictest of the two wins.
+- Moderation log: every ban, deletion and report decided by the checks goes through `ModerationLog.LogModeration` at Information; filter by `Action` (`Autoban`, `Delete`, `Report`).
+  Banlist bans, admin button bans and restores have their own Information lines.
 - Paid vs free chat (платный / бесплатный чат): `Config.NonFreeChat` is true for chats in `DOORMAN_ADMIN_CHAT_MAP`, or for every chat when the map is empty; free chats get LLM warnings from `MessageProcessor.FreeChatLlmChecks` instead of admin reports.
 - Report actions (users say "dontdelete", "deletedontreport", "autoban"): `MessageProcessor.DontDeleteButReportMessage` ("Сообщение НЕ удалено") and `DontDeleteButReportMessageWithApprove`, `DeleteAndReportMessage` ("Сообщение УДАЛЕНО", 10-minute read-only, restore button), `AutoBan` ("Авто-бан").
   In a free chat `DontDeleteButReportMessage` does nothing and `DeleteAndReportMessage` deletes without a report.

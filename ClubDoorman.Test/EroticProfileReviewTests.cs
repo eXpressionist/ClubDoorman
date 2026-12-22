@@ -432,7 +432,14 @@ public sealed class EroticProfileReviewTests
             Assert.That(_telegramRequests.Any(x => x.Method == "banChatMember"), Is.EqualTo(ban));
             Assert.That(_telegramRequests.Any(x => x.Method == "deleteMessage"), Is.EqualTo(ban || restrict));
             Assert.That(_telegramRequests.Any(x => x.Method == "restrictChatMember"), Is.EqualTo(restrict));
-            Assert.That(result, Is.EqualTo(ban || restrict ? CheckResult.NoMoreAction : CheckResult.Suspicious));
+            Assert.That(
+                result,
+                Is.EqualTo(
+                    ban ? CheckResult.Banned
+                    : restrict ? CheckResult.Deleted
+                    : CheckResult.Suspicious
+                )
+            );
             if (ban)
             {
                 Assert.That(_telegramRequests.Single(x => x.Method == "banChatMember").Body, Does.Contain(_user.Id.ToString()));

@@ -84,6 +84,15 @@ internal class ReactionHandler
             if (profile.Review is { Confirmed: true } review)
             {
                 await _bot.BanChatMember(chat.Id, user.Id, revokeMessages: false);
+                _logger.LogModeration(
+                    "Autoban",
+                    chat.Id,
+                    chat.Title,
+                    user.Id,
+                    Utils.FullName(user),
+                    reaction.MessageId,
+                    $"реакция. {review.Reason}"
+                );
                 await _bot.SendMessage(admChat, BuildReactionAutobanNotificationMessage(chat, user, reaction.MessageId, review.Reason));
                 return;
             }
@@ -91,6 +100,15 @@ internal class ReactionHandler
             _logger.LogDebug("Reaction bait spam probability {Prob}", attention.EroticProbability);
             if (attention.EroticProbability >= Consts.LlmLowProbability)
             {
+                _logger.LogModeration(
+                    "Report",
+                    chat.Id,
+                    chat.Title,
+                    user.Id,
+                    Utils.FullName(user),
+                    reaction.MessageId,
+                    $"реакция от эротического профиля {attention.EroticProbability * 100}%. {attention.Reason}"
+                );
                 var postLink = Utils.LinkToMessage(chat, reaction.MessageId);
                 ReplyParameters? replyParameters = null;
                 if (photo.Length != 0)

@@ -246,7 +246,7 @@ public sealed class MessageProcessorMlOverrideTests
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(result, Is.EqualTo(CheckResult.NoMoreAction));
+            Assert.That(result, Is.EqualTo(CheckResult.Deleted));
             Assert.That(fixture.Requests.Select(x => x.Method), Does.Contain("deleteMessage"));
             Assert.That(fixture.Requests.Select(x => x.Method), Does.Contain("restrictChatMember"));
             Assert.That(fixture.Requests.Select(x => x.Method), Does.Not.Contain("forwardMessage"));
@@ -363,7 +363,7 @@ public sealed class MessageProcessorMlOverrideTests
             var result = await fixture.Check(PaidChat).WaitAsync(TimeSpan.FromSeconds(5));
             using (Assert.EnterMultipleScope())
             {
-                Assert.That(result, Is.EqualTo(CheckResult.NoMoreAction));
+                Assert.That(result, Is.EqualTo(CheckResult.Deleted));
                 Assert.That(fixture.Requests.Select(x => x.Method), Does.Contain("deleteMessage"));
                 Assert.That(
                     fixture.Requests.Where(x => x.Method == "sendMessage").Select(RequestText),
@@ -421,7 +421,7 @@ public sealed class MessageProcessorMlOverrideTests
             var result = await fixture.Check(PaidChat).WaitAsync(TimeSpan.FromSeconds(5));
             using (Assert.EnterMultipleScope())
             {
-                Assert.That(result, Is.EqualTo(CheckResult.NoMoreAction));
+                Assert.That(result, Is.EqualTo(CheckResult.Deleted));
                 Assert.That(fixture.Requests.Select(x => x.Method), Does.Contain("deleteMessage"));
                 Assert.That(fixture.ReviewCompleted.Task.IsCompleted, Is.False);
                 Assert.That(
@@ -461,7 +461,7 @@ public sealed class MessageProcessorMlOverrideTests
 
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(result, Is.EqualTo(CheckResult.NoMoreAction));
+            Assert.That(result, Is.EqualTo(CheckResult.Deleted));
             Assert.That(await fixture.Records(), Is.Empty);
             Assert.That(fixture.Requests.Count(x => x.Method == "sendMessage"), Is.EqualTo(expectedReports));
         }
@@ -867,6 +867,133 @@ public sealed class MessageProcessorMlOverrideTests
         }
     }
 
+    [TestCase(PaidChat, "сообщение \x2014 с тире", -1.3f, 0.01, 0, "Pass", "Suspicious", "ML -1, LLM -1, тире +1")]
+    [TestCase(PaidChat, "остался архив с курсом, пишите", -0.26f, 0.62, 5, "Suspicious", "Pass", "ML +2, LLM +3")]
+    [TestCase(PaidChat, "привет", -2f, 0.01, 7, "Deleted", "Deleted", "только привет +7, ML -1, LLM -1")]
+    [TestCase(PaidChat, "обычный текст сообщения", 0.6f, 0.93, 11, "Banned", "Banned", "ML +4, LLM +7")]
+    [TestCase(PaidChat, "обычный текст сообщения", 0.6f, 0.2, 4, "Suspicious", "Deleted", "ML +4")]
+    [TestCase(FreeChat, "обычный текст сообщения", 0.6f, 0.93, 4, "Deleted", "Deleted", "ML +4")]
+    [TestCase(FreeChat, "обычный текст сообщения", 3.1f, 0.0, 10, "Banned", "Banned", "ML +10")]
+    [TestCase(FreeChat, "обычный текст сообщения", -1.3f, 0.93, 0, "Pass", "Pass", "ML -1")]
+    public async Task TextMessage_LogsPointsNextToAppliedVerdict(
+        long chatId,
+        string text,
+        float ml,
+        double llm,
+        int points,
+        string scored,
+        string applied,
+        string breakdown
+    )
+    {
+        await using var fixture = await Fixture.Create(ml, llm, llmAvailable: true, datasetReviewDisabledChat: chatId);
+
+        await fixture.CheckTextUpdate(chatId, text);
+
+        var line = fixture.InfoLinesWith("Points").Single();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(line["Points"], Is.EqualTo(points));
+            Assert.That(line["Scored"]?.ToString(), Is.EqualTo(scored));
+            Assert.That(line["Content"]?.ToString(), Is.EqualTo(applied));
+            Assert.That(line["Applied"]?.ToString(), Is.EqualTo(applied));
+            Assert.That(line["Breakdown"], Is.EqualTo(breakdown));
+            Assert.That(line["MlScore"], Is.EqualTo(ml));
+            Assert.That(line["LlmProbability"], chatId == PaidChat ? Is.EqualTo(llm) : Is.Null);
+        }
+    }
+
+    [Test]
+    public async Task UnavailableLlm_IsNotScoredAsConfidentHam()
+    {
+        await using var fixture = await Fixture.Create(0.6f, 0, llmAvailable: false);
+
+        await fixture.CheckTextUpdate(PaidChat, "обычный текст сообщения");
+
+        var line = fixture.InfoLinesWith("Points").Single();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(line["Breakdown"], Is.EqualTo("ML +4"));
+            Assert.That(line["LlmProbability"], Is.Null);
+        }
+    }
+
+    [Test]
+    public async Task SameTextInAnotherChat_AddsPoints_EvenWhenTheFirstOneWasDeleted()
+    {
+        await using var fixture = await Fixture.Create(0.6f, 0.8, llmAvailable: true);
+
+        await fixture.CheckTextUpdate(FreeChat, "материал по крипте, пишите в лс");
+        await fixture.CheckTextUpdate(PaidChat, "материал по крипте, пишите в лс");
+
+        var line = fixture.InfoLinesWith("Points").Last();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(line["Breakdown"], Is.EqualTo("ML +4, LLM +5, дубль +3"));
+            Assert.That(line["Scored"], Is.EqualTo(CheckResult.Banned));
+            Assert.That(line["Applied"], Is.EqualTo(CheckResult.Deleted));
+        }
+    }
+
+    [Test]
+    public async Task MarketologsChat_IsNeverScoredAsBan()
+    {
+        await using var fixture = await Fixture.Create(3.1f, 0.99, llmAvailable: true, marketologsChat: PaidChat);
+
+        await fixture.CheckTextUpdate(PaidChat, "обычный текст сообщения");
+
+        var line = fixture.InfoLinesWith("Points").Single();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(line["Points"], Is.EqualTo(18));
+            Assert.That(line["Scored"], Is.EqualTo(CheckResult.Deleted));
+            Assert.That(line["Applied"], Is.EqualTo(CheckResult.Suspicious));
+        }
+    }
+
+    [Test]
+    public async Task CleanMessage_GivesNoDiscountToSpamProfile()
+    {
+        await using var fixture = await Fixture.Create(
+            -3f,
+            0.0,
+            llmAvailable: true,
+            userBio: "Крипто приватки бесплатно https://t.me/+AbCdEf123"
+        );
+
+        await fixture.CheckTextUpdate(PaidChat, "согласен с автором, отличный разбор");
+
+        var line = fixture.InfoLinesWith("Points").Single();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(line["Scored"], Is.EqualTo(CheckResult.Pass));
+            Assert.That(line["Profile"], Is.EqualTo(CheckResult.Banned));
+            Assert.That(line["ScoredTotal"], Is.EqualTo(CheckResult.Banned));
+            Assert.That(line["Applied"], Is.EqualTo(CheckResult.Banned));
+            Assert.That(fixture.Requests.Count(x => x.Method == "banChatMember"), Is.EqualTo(1));
+        }
+    }
+
+    [TestCase(3.1f, 0.0, "Autoban")]
+    [TestCase(0.6f, 0.5, "Delete")]
+    [TestCase(0.6f, 0.1, "Report")]
+    public async Task ModerationAction_IsLoggedAtInformation(float ml, double llm, string action)
+    {
+        await using var fixture = await Fixture.Create(ml, llm, llmAvailable: true);
+
+        await fixture.CheckTextUpdate(PaidChat, "обычный текст сообщения");
+
+        var line = fixture.InfoLinesWith("Action").Single();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(line["Action"], Is.EqualTo(action));
+            Assert.That(line["ChatId"], Is.EqualTo(PaidChat));
+            Assert.That(line["UserId"], Is.EqualTo(42));
+            Assert.That(line["MessageId"], Is.EqualTo(127));
+            Assert.That(line["Reason"]?.ToString(), Does.StartWith("ML решил что это спам"));
+        }
+    }
+
     private static void AssertReportOnly(Fixture fixture, CheckResult result)
     {
         var adminRequests = fixture.Requests.Where(x => x.Method is "forwardMessage" or "sendMessage").ToArray();
@@ -963,7 +1090,7 @@ public sealed class MessageProcessorMlOverrideTests
     {
         using (Assert.EnterMultipleScope())
         {
-            Assert.That(result, Is.EqualTo(CheckResult.NoMoreAction));
+            Assert.That(result, Is.EqualTo(CheckResult.Deleted));
             Assert.That(fixture.Requests.Select(x => x.Method), Does.Contain("deleteMessage"));
             Assert.That(fixture.Requests.Select(x => x.Method), Does.Contain("restrictChatMember"));
         }
@@ -1024,6 +1151,12 @@ public sealed class MessageProcessorMlOverrideTests
         public ConcurrentQueue<string> JevRequests { get; }
         public TaskCompletionSource ReviewCompleted { get; }
 
+        /// <summary>Information lines of the message processor that carry this property, oldest first.</summary>
+        public IReadOnlyDictionary<string, object?>[] InfoLinesWith(string property) =>
+            ((ReviewLogger)_services.GetRequiredService<ILogger<MessageProcessor>>())
+                .Information.Where(x => x.ContainsKey(property))
+                .ToArray();
+
         public Task<IReadOnlyList<SpamHamRecord>> Records() =>
             _services.GetRequiredService<SpamHamClassifier>().GetLatestSpamHamRecords(10);
 
@@ -1042,7 +1175,9 @@ public sealed class MessageProcessorMlOverrideTests
             bool? predictedSpam = null,
             string? forwardError = null,
             string? stickerSetTitle = null,
-            long? datasetReviewDisabledChat = null
+            long? datasetReviewDisabledChat = null,
+            string? userBio = null,
+            long? marketologsChat = null
         )
         {
             var values = new Dictionary<string, string?>
@@ -1056,7 +1191,7 @@ public sealed class MessageProcessorMlOverrideTests
                 ["DOORMAN_FREE_LLM_API"] = null,
                 ["DOORMAN_CLUB_SERVICE_TOKEN"] = null,
                 ["DOORMAN_HIGH_CONFIDENCE_AUTOBAN_DISABLE"] = null,
-                ["DOORMAN_CHANNEL_MARKETOLOGY_EXCLUSION"] = null,
+                ["DOORMAN_CHANNEL_MARKETOLOGY_EXCLUSION"] = marketologsChat?.ToString(),
                 ["DOORMAN_LOW_CONFIDENCE_HAM_ENABLE"] = lowConfidenceHamForward ? "true" : null,
                 ["DOORMAN_APPROVED_ML_SPAM_CHECK_DISABLE"] = null,
                 ["DOORMAN_DATASET_REVIEW_DISABLE"] = datasetReviewDisabledChat?.ToString(),
@@ -1104,6 +1239,20 @@ public sealed class MessageProcessorMlOverrideTests
                                         title = stickerSetTitle,
                                         sticker_type = "regular",
                                         stickers = Array.Empty<object>(),
+                                    },
+                                }
+                            );
+                        if (method == "getChat" && userBio != null)
+                            return JsonResponse(
+                                new
+                                {
+                                    ok = true,
+                                    result = new
+                                    {
+                                        id = 42,
+                                        type = "private",
+                                        first_name = "Test",
+                                        bio = userBio,
                                     },
                                 }
                             );
@@ -1265,12 +1414,12 @@ public sealed class MessageProcessorMlOverrideTests
             };
             var method = typeof(MessageProcessor).GetMethod("CheckMessageContent", BindingFlags.Instance | BindingFlags.NonPublic)!;
             var result =
-                (Task<CheckResult>)
+                (Task<ContentCheck>)
                     method.Invoke(
                         processor,
                         [message, _user, message.Text!, message.Text!, message.Text!, message.Chat, CancellationToken.None]
                     )!;
-            return await result;
+            return (await result).Result;
         }
 
         public async Task CheckTextUpdate(long chatId, string text)
@@ -1524,6 +1673,8 @@ public sealed class MessageProcessorMlOverrideTests
 
         private sealed class ReviewLogger(TaskCompletionSource completed) : ILogger<MessageProcessor>
         {
+            public ConcurrentQueue<IReadOnlyDictionary<string, object?>> Information { get; } = new();
+
             public IDisposable? BeginScope<TState>(TState state)
                 where TState : notnull => null;
 
@@ -1537,6 +1688,8 @@ public sealed class MessageProcessorMlOverrideTests
                 Func<TState, Exception?, string> formatter
             )
             {
+                if (logLevel == LogLevel.Information && state is IEnumerable<KeyValuePair<string, object?>> properties)
+                    Information.Enqueue(properties.ToDictionary(x => x.Key, x => x.Value));
                 if (formatter(state, exception).StartsWith("Spam/ham dataset review finished", StringComparison.Ordinal))
                     completed.TrySetResult();
             }

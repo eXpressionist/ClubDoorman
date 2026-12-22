@@ -138,7 +138,7 @@ internal class AdminCommandHandler
                             return;
                         try
                         {
-                            _logger.LogDebug("Someone pressed button to ban chat {ChatId} user {UserId}", chatId, userId);
+                            _logger.LogInformation("Someone pressed button to ban chat {ChatId} user {UserId}", chatId, userId);
                             await _bot.BanChatMember(chatId, userId);
                             await _bot.SendMessage(
                                 admChat,
@@ -168,7 +168,7 @@ internal class AdminCommandHandler
                             return;
                         try
                         {
-                            _logger.LogDebug(
+                            _logger.LogInformation(
                                 "Someone pressed button to ban (no mark) chat {ChatId} user {UserId}",
                                 chatIdNoMark,
                                 userIdNoMark
@@ -194,7 +194,7 @@ internal class AdminCommandHandler
                             return;
                         try
                         {
-                            _logger.LogDebug("Someone pressed button to ban chat {ChatId} chan {ChannelId}", chatId, fromChannelId);
+                            _logger.LogInformation("Someone pressed button to ban chat {ChatId} chan {ChannelId}", chatId, fromChannelId);
                             await _bot.BanChatSenderChat(chatId, fromChannelId);
                             await _bot.SendMessage(
                                 admChat,
@@ -535,7 +535,7 @@ internal class AdminCommandHandler
 
     private async Task<bool> RestoreMessage(DeletedMessageInfo deletedInfo, Message? adminMessageForReply, long admChat)
     {
-        _logger.LogDebug(
+        _logger.LogInformation(
             "RestoreMessage called: chatId={ChatId}, userId={UserId}, hasPhoto={HasPhoto}, hasVideo={HasVideo}",
             deletedInfo.ChatId,
             deletedInfo.UserId,
