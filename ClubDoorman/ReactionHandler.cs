@@ -100,15 +100,6 @@ internal class ReactionHandler
             _logger.LogDebug("Reaction bait spam probability {Prob}", attention.EroticProbability);
             if (attention.EroticProbability >= Consts.LlmLowProbability)
             {
-                _logger.LogModeration(
-                    "Report",
-                    chat.Id,
-                    chat.Title,
-                    user.Id,
-                    Utils.FullName(user),
-                    reaction.MessageId,
-                    $"реакция от эротического профиля {attention.EroticProbability * 100}%. {attention.Reason}"
-                );
                 var postLink = Utils.LinkToMessage(chat, reaction.MessageId);
                 ReplyParameters? replyParameters = null;
                 if (photo.Length != 0)
@@ -128,6 +119,15 @@ internal class ReactionHandler
                     $"Вероятность что реакцию поставил профиль эротического содержания {attention.EroticProbability * 100}%.{Environment.NewLine}{attention.Reason}{Environment.NewLine}Бан не сможет снять реакцию, если хотите - сходите по ссылке в посте и зарепортите его вручную.{Environment.NewLine}Юзер {Utils.FullName(user)}{at} из чата {chat.Title}{Environment.NewLine}{postLink}",
                     replyParameters: replyParameters,
                     replyMarkup: new InlineKeyboardMarkup(keyboard)
+                );
+                _logger.LogModeration(
+                    "Report",
+                    chat.Id,
+                    chat.Title,
+                    user.Id,
+                    Utils.FullName(user),
+                    reaction.MessageId,
+                    $"реакция от эротического профиля {attention.EroticProbability * 100}%. {attention.Reason}"
                 );
             }
         }

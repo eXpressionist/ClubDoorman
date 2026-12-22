@@ -8,7 +8,6 @@ namespace ClubDoorman;
 /// </summary>
 internal sealed record MessageSignals
 {
-    public required float MlScore { get; init; }
     public required int LookalikeWords { get; init; }
     public required bool UnwantedChars { get; init; }
     public required bool TooManyEmojis { get; init; }
@@ -16,6 +15,9 @@ internal sealed record MessageSignals
     public required bool OnlyHello { get; init; }
     public required bool Duplicate { get; init; }
     public required bool EmDash { get; init; }
+
+    /// <summary>Filled in last: the classifier may still be training when the simple filters have already decided.</summary>
+    public float MlScore { get; set; }
 
     /// <summary>Null when the LLM was not asked or did not answer, which is not the same as a confident "not spam".</summary>
     public double? LlmProbability { get; set; }

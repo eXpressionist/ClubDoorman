@@ -994,6 +994,63 @@ public sealed class MessageProcessorMlOverrideTests
         }
     }
 
+    [Test]
+    public async Task FailedAutoban_IsNotLoggedAsBan()
+    {
+        await using var fixture = await Fixture.Create(
+            3.1f,
+            0.0,
+            llmAvailable: true,
+            forwardError: "Bad Request: message to forward not found"
+        );
+
+        Assert.That(async () => await fixture.CheckTextUpdate(PaidChat, "обычный текст сообщения"), Throws.Exception);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(fixture.Requests.Select(x => x.Method), Does.Not.Contain("banChatMember"));
+            Assert.That(fixture.InfoLinesWith("Action"), Is.Empty);
+        }
+    }
+
+    [Test]
+    public async Task ActionOnChannelMessage_IsLoggedWithTheChannelAsSender()
+    {
+        await using var fixture = await Fixture.Create(0.6f, 0.5, llmAvailable: true);
+
+        await fixture.Check(PaidChat, senderChat: new Chat { Id = -1005, Title = "Spam channel" });
+
+        var line = fixture.InfoLinesWith("Action").Single();
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(line["UserId"], Is.EqualTo(-1005));
+            Assert.That(line["User"], Is.EqualTo("Spam channel"));
+        }
+    }
+
+    [Test]
+    public async Task SimpleFilter_DoesNotWaitForClassifierTraining()
+    {
+        await using var fixture = await Fixture.Create(-1f, 0.0, llmAvailable: true);
+        var trained = fixture.UntrainClassifier();
+
+        var handling = fixture.CheckTextUpdate(FreeChat, "ищу партнеров");
+        try
+        {
+            Assert.That(
+                () => fixture.Requests.Select(x => x.Method).ToArray(),
+                Does.Contain("deleteMessage").After(5).Seconds.PollEvery(20).MilliSeconds
+            );
+        }
+        finally
+        {
+            trained();
+        }
+        await handling.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.That(fixture.InfoLinesWith("Points").Single()["Breakdown"], Is.EqualTo("стоп-слова +7, ML -1"));
+    }
+
     private static void AssertReportOnly(Fixture fixture, CheckResult result)
     {
         var adminRequests = fixture.Requests.Where(x => x.Method is "forwardMessage" or "sendMessage").ToArray();
@@ -1394,7 +1451,17 @@ public sealed class MessageProcessorMlOverrideTests
             return result;
         }
 
-        public async Task<CheckResult> Check(long chatId, string? replyText = null)
+        /// <summary>Puts the classifier back to its state right after a start; the returned action finishes the training.</summary>
+        public Action UntrainClassifier()
+        {
+            var classifier = _services.GetRequiredService<SpamHamClassifier>();
+            var engine = typeof(SpamHamClassifier).GetField("_engine", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var trained = engine.GetValue(classifier);
+            engine.SetValue(classifier, null);
+            return () => engine.SetValue(classifier, trained);
+        }
+
+        public async Task<CheckResult> Check(long chatId, string? replyText = null, Chat? senderChat = null)
         {
             var processor = _services.GetRequiredService<MessageProcessor>();
             _reviewStarted =
@@ -1410,6 +1477,7 @@ public sealed class MessageProcessorMlOverrideTests
                     Type = ChatType.Supergroup,
                 },
                 Text = "ordinary message with enough text",
+                SenderChat = senderChat,
                 ReplyToMessage = replyText == null ? null : new Message { Id = 122, Text = replyText },
             };
             var method = typeof(MessageProcessor).GetMethod("CheckMessageContent", BindingFlags.Instance | BindingFlags.NonPublic)!;
