@@ -66,6 +66,20 @@ public sealed class MessageProcessorMlOverrideTests
         }
     }
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task RestrictedUpdate_IsReportedOnlyWhenSomeoneElseMadeIt(bool leftByThemselves)
+    {
+        await using var fixture = await Fixture.Create(score: -1f, llmProbability: 0.0, llmAvailable: true);
+
+        await fixture.RestrictedUpdate(PaidChat, leftByThemselves);
+
+        Assert.That(
+            fixture.Requests.Where(x => x.Method == "sendMessage").Select(RequestText),
+            leftByThemselves ? Is.Empty : Has.One.Contains("дал(а) ридонли")
+        );
+    }
+
     [Test]
     public async Task PaidHamWithEmDash_IsReportedWithoutDeletion()
     {
@@ -1537,6 +1551,45 @@ public sealed class MessageProcessorMlOverrideTests
                             Date = DateTime.UtcNow,
                             OldChatMember = new ChatMemberLeft { User = _user },
                             NewChatMember = new ChatMemberMember { User = _user },
+                        },
+                    },
+                    CancellationToken.None
+                );
+        }
+
+        /// <param name="leftByThemselves">The restricted user leaves the chat; otherwise an admin restricts a member.</param>
+        public async Task RestrictedUpdate(long chatId, bool leftByThemselves)
+        {
+            var until = DateTime.UtcNow.AddMinutes(10);
+            await _services
+                .GetRequiredService<MessageProcessor>()
+                .HandleUpdate(
+                    new Update
+                    {
+                        ChatMember = new ChatMemberUpdated
+                        {
+                            Chat = new Chat
+                            {
+                                Id = chatId,
+                                Title = chatId == PaidChat ? "Paid" : "Free",
+                                Type = ChatType.Supergroup,
+                            },
+                            From = leftByThemselves ? _user : new User { Id = _user.Id + 1, FirstName = "Admin" },
+                            Date = DateTime.UtcNow,
+                            OldChatMember = leftByThemselves
+                                ? new ChatMemberRestricted
+                                {
+                                    User = _user,
+                                    IsMember = true,
+                                    UntilDate = until,
+                                }
+                                : new ChatMemberMember { User = _user },
+                            NewChatMember = new ChatMemberRestricted
+                            {
+                                User = _user,
+                                IsMember = !leftByThemselves,
+                                UntilDate = until,
+                            },
                         },
                     },
                     CancellationToken.None

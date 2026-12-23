@@ -1555,6 +1555,9 @@ internal class MessageProcessor
             }
             case ChatMemberStatus.Kicked or ChatMemberStatus.Restricted:
                 StopWatchingNewcomer(key);
+                // A restricted user who leaves or rejoins stays Restricted, and the update comes from the user, not from an admin
+                if (chatMember.From.Id == newChatMember.User.Id)
+                    break;
                 if (!_config.NonFreeChat(chatMember.Chat.Id))
                     break;
 
