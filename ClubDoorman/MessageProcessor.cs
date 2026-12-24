@@ -9,12 +9,20 @@ using Telegram.Bot.Types.ReplyMarkups;
 
 namespace ClubDoorman;
 
+/// <summary>Ordered by severity, the strictest of several verdicts wins. Anything above Suspicious ends the checks.</summary>
 internal enum CheckResult
 {
     Pass,
     Suspicious,
-    NoMoreAction,
+
+    /// <summary>The user solved the in-chat captcha, the message stays.</summary>
+    Challenged,
+    Deleted,
+    Banned,
 }
+
+/// <summary>Signals are null when points do not apply: no text, a known bad message, or an emoji-only one that gets a captcha.</summary>
+internal sealed record ContentCheck(CheckResult Result, MessageSignals? Signals);
 
 internal enum AdminForwardFallbackMessageKind
 {
@@ -73,6 +81,9 @@ internal class MessageProcessor
     private readonly ConcurrentDictionary<(long ChatId, long UserId), CancellationTokenSource> _newcomersOnWatch = new();
     private readonly HybridCache _hybridCache;
     private readonly SpamDeduplicationCache _spamDeduplicationCache;
+
+    // the moderation cache above sees only messages that passed as ham, while points count duplicates among all of them
+    private readonly SpamDeduplicationCache _scoredMessages = new();
     private readonly BioInviteTracker _bioInviteTracker;
     private readonly TelegramInvitePreviews _invitePreviews;
     private User? _me;
@@ -188,6 +199,7 @@ internal class MessageProcessor
                         }
                         await _bot.DeleteMessage(chat, message.MessageId, stoppingToken);
                         await _bot.BanChatSenderChat(chat, message.SenderChat.Id, stoppingToken);
+                        LogAction("Autoban", message, "сообщение от имени канала");
                         var stats = _statistics.Stats.GetOrAdd(chat.Id, new Stats(chat.Title) { Id = chat.Id });
                         stats.Channels++;
                     }
@@ -356,28 +368,16 @@ internal class MessageProcessor
         using var logScopeName = _logger.BeginScope("User {Usr}", Utils.FullName(user));
         _recentMessagesStorage.Add(user.Id, chat.Id, message);
 
-        var contentResult = await CheckMessageContent(message, user, rawText ?? "", text, expandedText, chat, stoppingToken);
-        if (contentResult == CheckResult.NoMoreAction)
-            return;
-
-        var (bioResult, userChat) = await CheckUserBio(message, user, stoppingToken);
-        if (bioResult == CheckResult.NoMoreAction)
-            return;
-
-        // the message survived the ML check, so a free chat may now ask its own endpoint about it - without waiting,
-        // a local model takes minutes and all it can do afterwards is post a warning
-        if (_config.FreeLlmEnabled(chat.Id))
-            FreeChatLlmChecks(message, user, userChat, stoppingToken).FireAndForget(_logger, nameof(FreeChatLlmChecks));
-
-        var profileResult = await CheckUserProfile(message, user, userChat, text, chat, admChat, stoppingToken);
-        if (profileResult == CheckResult.NoMoreAction)
-            return;
+        var (contentResult, signals) = await CheckMessageContent(message, user, rawText ?? "", text, expandedText, chat, stoppingToken);
+        CheckResult? profileResult =
+            contentResult > CheckResult.Suspicious ? null : await CheckBioAndProfile(message, user, text, chat, admChat, stoppingToken);
+        if (signals != null)
+            LogScore(message, user, signals, contentResult, profileResult);
 
         if (
             update.Message != null
             && update.EditedMessage == null
             && contentResult == CheckResult.Pass
-            && bioResult == CheckResult.Pass
             && profileResult == CheckResult.Pass
         )
         {
@@ -385,7 +385,62 @@ internal class MessageProcessor
         }
     }
 
-    private async Task<CheckResult> CheckMessageContent(
+    private async Task<CheckResult> CheckBioAndProfile(
+        Message message,
+        User user,
+        string text,
+        Chat chat,
+        long admChat,
+        CancellationToken stoppingToken
+    )
+    {
+        var (bioResult, userChat) = await CheckUserBio(message, user, stoppingToken);
+        if (bioResult > CheckResult.Suspicious)
+            return bioResult;
+
+        // the message survived the ML check, so a free chat may now ask its own endpoint about it - without waiting,
+        // a local model takes minutes and all it can do afterwards is post a warning
+        if (_config.FreeLlmEnabled(chat.Id))
+            FreeChatLlmChecks(message, user, userChat, stoppingToken).FireAndForget(_logger, nameof(FreeChatLlmChecks));
+
+        var profileResult = await CheckUserProfile(message, user, userChat, text, chat, admChat, stoppingToken);
+        return Strictest(bioResult, profileResult);
+    }
+
+    private static CheckResult Strictest(CheckResult a, CheckResult b) => a > b ? a : b;
+
+    /// <summary>
+    /// Shadow mode: the points decide nothing yet. The line puts the verdict they would give next to the one that was applied.
+    /// </summary>
+    private void LogScore(Message message, User user, MessageSignals signals, CheckResult contentResult, CheckResult? profileResult)
+    {
+        var chatId = message.Chat.Id;
+        var thresholds =
+            _config.MarketologsChats.Contains(chatId) ? ScoreThresholds.Marketologs
+            : _config.NonFreeChat(chatId) ? ScoreThresholds.Paid
+            : ScoreThresholds.Free;
+        var score = MessageScore.From(signals);
+        var scored = thresholds.Judge(score.Points);
+        _logger.LogInformation(
+            "Message scored {Points} ({Breakdown}): {Scored}, current text checks {Content}, profile {Profile}. "
+                + "Total by points {ScoredTotal}, applied {Applied}. ML {MlScore}, LLM {LlmProbability}, "
+                + "chat {ChatId}, user {UserId}, message {MessageId}",
+            score.Points,
+            score.Breakdown,
+            scored,
+            contentResult,
+            profileResult,
+            Strictest(scored, profileResult ?? CheckResult.Pass),
+            Strictest(contentResult, profileResult ?? CheckResult.Pass),
+            signals.MlScore,
+            signals.LlmProbability,
+            chatId,
+            message.SenderChat?.Id ?? user.Id,
+            message.MessageId
+        );
+    }
+
+    private async Task<ContentCheck> CheckMessageContent(
         Message message,
         User user,
         string rawText,
@@ -396,81 +451,128 @@ internal class MessageProcessor
     )
     {
         if (string.IsNullOrWhiteSpace(text))
-        {
-            _logger.LogDebug("Empty text/caption");
-            // Spam packs advertise in the pack title, but sticker-maker bots sign legit packs the same way
-            if (
-                message.Sticker?.SetName is { } stickerSetName
-                && await GetStickerSetTitle(stickerSetName, stoppingToken) is { } stickerSetTitle
-                && SimpleFilters.HasBotOrInviteLink(stickerSetTitle)
-            )
-            {
-                _logger.LogDebug("StickerSetLink");
-                return await ChallengeOrDelete(
-                    message,
-                    StickerSetLinkCheckPrompt,
-                    $"{StickerSetLinkTimeoutReason}: {stickerSetTitle}",
-                    stoppingToken
-                );
-            }
-            if (message.Photo != null && _config.LlmEnabled(chat.Id))
-            {
-                var spamCheck = await _aiChecks.GetSpamProbability(message);
-                if (spamCheck.Probability >= Consts.LlmLowProbability)
-                {
-                    var reason = $"LLM думает что это спам {spamCheck.Probability * 100}%{Environment.NewLine}{spamCheck.Reason}";
-                    if (spamCheck.Probability >= Consts.LlmHighProbability && !_config.MarketologsChats.Contains(chat.Id))
-                    {
-                        await DeleteAndReportMessage(message, reason, stoppingToken);
-                        return CheckResult.NoMoreAction;
-                    }
-                    await DontDeleteButReportMessage(message, reason, stoppingToken);
-                    return CheckResult.Suspicious;
-                }
-            }
-            else if (message.Dice != null)
-            {
-                return CheckResult.Pass;
-            }
-            else if (!_config.NonFreeChat(chat.Id))
-            {
-                return CheckResult.Pass;
-            }
-            else
-            {
-                await DontDeleteButReportMessage(
-                    message,
-                    "пустое сообщение/подпись (вероятно картинка/видео/кружок/голосовуха)",
-                    stoppingToken
-                );
-                return CheckResult.Suspicious;
-            }
-            return CheckResult.Pass;
-        }
+            return new ContentCheck(await CheckMessageWithoutText(message, chat, stoppingToken), null);
         if (_badMessageManager.KnownBadMessage(text))
         {
             _logger.LogDebug("KnownBadMessage");
             await HandleBadMessage(message, user, stoppingToken);
-            return CheckResult.NoMoreAction;
+            return new ContentCheck(CheckResult.Banned, null);
         }
+
         var normalized = TextProcessor.NormalizeText(expandedText);
-        var lookalike = SimpleFilters.FindAllRussianWordsWithLookalikeSymbolsInNormalizedText(normalized);
-        if (lookalike.Count > 2)
+        var emojiCheck = !_config.EmojiCheckDisabledChats.Contains(chat.Id);
+        var onlyEmojis = emojiCheck && SimpleFilters.HasOnlyEmojis(rawText);
+        // not awaited here: after a start the classifier trains for seconds, and the simple filters must not wait for it
+        var ml = _classifier.IsSpam(normalized);
+        var signals = new MessageSignals
+        {
+            LookalikeWords = SimpleFilters.FindAllRussianWordsWithLookalikeSymbolsInNormalizedText(normalized).Count,
+            UnwantedChars = SimpleFilters.HasUnwantedChars(normalized),
+            TooManyEmojis = emojiCheck && SimpleFilters.TooManyEmojis(text),
+            StopWords = SimpleFilters.HasStopWords(normalized),
+            OnlyHello = SimpleFilters.HasOnlyHelloWord(text),
+            Duplicate =
+                text.Length > 10
+                && _scoredMessages.AddAndCheck(text, chat.Id, chat.Title, message.Id, user.Id, user.FirstName, user.LastName).Count > 0,
+            // rawText, not text: a quoted reply carries someone else's typography
+            EmDash = SimpleFilters.HasEmDash(rawText),
+        };
+        var result = await CheckText(message, user, onlyEmojis, text, normalized, ml, signals, chat, stoppingToken);
+        if (onlyEmojis)
+            return new ContentCheck(result, null);
+        signals.MlScore = (await ml).Score;
+        return new ContentCheck(result, signals);
+    }
+
+    private async Task<CheckResult> CheckMessageWithoutText(Message message, Chat chat, CancellationToken stoppingToken)
+    {
+        _logger.LogDebug("Empty text/caption");
+        // Spam packs advertise in the pack title, but sticker-maker bots sign legit packs the same way
+        if (
+            message.Sticker?.SetName is { } stickerSetName
+            && await GetStickerSetTitle(stickerSetName, stoppingToken) is { } stickerSetTitle
+            && SimpleFilters.HasBotOrInviteLink(stickerSetTitle)
+        )
+        {
+            _logger.LogDebug("StickerSetLink");
+            return await ChallengeOrDelete(
+                message,
+                StickerSetLinkCheckPrompt,
+                $"{StickerSetLinkTimeoutReason}: {stickerSetTitle}",
+                stoppingToken
+            );
+        }
+        if (message.Photo != null && _config.LlmEnabled(chat.Id))
+        {
+            var spamCheck = await _aiChecks.GetSpamProbability(message);
+            if (spamCheck.Probability >= Consts.LlmLowProbability)
+            {
+                var reason = $"LLM думает что это спам {spamCheck.Probability * 100}%{Environment.NewLine}{spamCheck.Reason}";
+                if (spamCheck.Probability >= Consts.LlmHighProbability && !_config.MarketologsChats.Contains(chat.Id))
+                {
+                    await DeleteAndReportMessage(message, reason, stoppingToken);
+                    return CheckResult.Deleted;
+                }
+                await DontDeleteButReportMessage(message, reason, stoppingToken);
+                return CheckResult.Suspicious;
+            }
+        }
+        else if (message.Dice != null)
+        {
+            return CheckResult.Pass;
+        }
+        else if (!_config.NonFreeChat(chat.Id))
+        {
+            return CheckResult.Pass;
+        }
+        else
+        {
+            await DontDeleteButReportMessage(
+                message,
+                "пустое сообщение/подпись (вероятно картинка/видео/кружок/голосовуха)",
+                stoppingToken
+            );
+            return CheckResult.Suspicious;
+        }
+        return CheckResult.Pass;
+    }
+
+    private async Task<CheckResult> CheckText(
+        Message message,
+        User user,
+        bool onlyEmojis,
+        string text,
+        string normalized,
+        Task<(bool Spam, float Score)> ml,
+        MessageSignals signals,
+        Chat chat,
+        CancellationToken stoppingToken
+    )
+    {
+        async Task<AiChecks.SpamProbability> AskLlm(Task<AiChecks.SpamProbability>? asked = null)
+        {
+            var verdict = await (asked ?? _aiChecks.GetSpamProbability(message).AsTask());
+            signals.LlmProbability = verdict.IsAvailable ? verdict.Probability : null;
+            return verdict;
+        }
+
+        if (signals.LookalikeWords > 2)
         {
             _logger.LogDebug("lookalike");
+            var lookalike = SimpleFilters.FindAllRussianWordsWithLookalikeSymbolsInNormalizedText(normalized);
             var tailMessage = lookalike.Count > 5 ? ", и другие" : "";
             var reason = $"Были найдены слова маскирующиеся под русские: {string.Join(", ", lookalike.Take(5))}{tailMessage}";
             if (!_config.LookAlikeAutoBan || _config.MarketologsChats.Contains(chat.Id))
             {
                 await DeleteAndReportMessage(message, reason, stoppingToken);
-                return CheckResult.NoMoreAction;
+                return CheckResult.Deleted;
             }
 
             await AutoBan(message, reason, stoppingToken);
-            return CheckResult.NoMoreAction;
+            return CheckResult.Banned;
         }
 
-        if (SimpleFilters.HasUnwantedChars(normalized))
+        if (signals.UnwantedChars)
         {
             const string reason = "В этом сообщении необычные буквы";
 
@@ -481,20 +583,20 @@ internal class MessageProcessor
             }
             if (_config.LlmEnabled(chat.Id))
             {
-                var spamCheck = await _aiChecks.GetSpamProbability(message);
+                var spamCheck = await AskLlm();
                 if (spamCheck.Probability >= Consts.LlmHighProbability)
                 {
                     await AutoBan(message, $"{reason}{Environment.NewLine}{spamCheck.Reason}", stoppingToken);
-                    return CheckResult.NoMoreAction;
+                    return CheckResult.Banned;
                 }
                 await DeleteAndReportMessage(message, $"{reason}{Environment.NewLine}{spamCheck.Reason}", stoppingToken);
-                return CheckResult.NoMoreAction;
+                return CheckResult.Deleted;
             }
             await DeleteAndReportMessage(message, reason, stoppingToken);
-            return CheckResult.NoMoreAction;
+            return CheckResult.Deleted;
         }
 
-        if (!_config.EmojiCheckDisabledChats.Contains(chat.Id) && SimpleFilters.HasOnlyEmojis(rawText))
+        if (onlyEmojis)
         {
             _logger.LogDebug("EmojiOnlyMessage");
             return await ChallengeOrDelete(
@@ -505,7 +607,7 @@ internal class MessageProcessor
             );
         }
 
-        if (!_config.EmojiCheckDisabledChats.Contains(chat.Id) && SimpleFilters.TooManyEmojis(text))
+        if (signals.TooManyEmojis)
         {
             _logger.LogDebug("TooManyEmojis");
             const string reason = "В этом сообщении многовато эмоджи";
@@ -517,26 +619,26 @@ internal class MessageProcessor
             }
             if (text.Length > 10 && _config.LlmEnabled(chat.Id))
             {
-                var spamCheck = await _aiChecks.GetSpamProbability(message);
+                var spamCheck = await AskLlm();
                 if (spamCheck.Probability >= Consts.LlmHighProbability)
                 {
                     await AutoBan(message, $"{reason}{Environment.NewLine}{spamCheck.Reason}", stoppingToken);
-                    return CheckResult.NoMoreAction;
+                    return CheckResult.Banned;
                 }
                 await DeleteAndReportMessage(message, $"{reason}{Environment.NewLine}{spamCheck.Reason}", stoppingToken);
-                return CheckResult.NoMoreAction;
+                return CheckResult.Deleted;
             }
             await DeleteAndReportMessage(message, reason, stoppingToken);
-            return CheckResult.NoMoreAction;
+            return CheckResult.Deleted;
         }
 
-        if (SimpleFilters.HasStopWords(normalized))
+        if (signals.StopWords)
         {
             await DeleteAndReportMessage(message, "В этом сообщении есть стоп-слова", stoppingToken);
-            return CheckResult.NoMoreAction;
+            return CheckResult.Deleted;
         }
         _logger.LogDebug("Normalized:\n {Norm}", normalized);
-        var (spam, score) = await _classifier.IsSpam(normalized);
+        var (_, score) = await ml;
         var lowConfidenceHam =
             score is > -0.5f and <= Consts.ClassifierSpamScoreThreshold && _config.LowConfidenceHamForward && _config.NonFreeChat(chat.Id);
         var (luna, datasetReviewStarted) = StartDatasetReview(
@@ -552,11 +654,11 @@ internal class MessageProcessor
             if (score > 3 && _config.HighConfidenceAutoBan && !_config.MarketologsChats.Contains(chat.Id))
             {
                 await AutoBan(message, reason, stoppingToken);
-                return CheckResult.NoMoreAction;
+                return CheckResult.Banned;
             }
             if (_config.LlmEnabled(chat.Id))
             {
-                var spamCheck = luna == null ? await _aiChecks.GetSpamProbability(message) : await luna;
+                var spamCheck = await AskLlm(luna);
 
                 if (_config.MarketologsChats.Contains(chat.Id))
                 {
@@ -572,18 +674,18 @@ internal class MessageProcessor
                 if (ShouldAutoBanMlSpam(score, spamCheck.Probability))
                 {
                     await AutoBan(message, $"{reason}{llmScore}{Environment.NewLine}{spamCheck.Reason}", stoppingToken);
-                    return CheckResult.NoMoreAction;
+                    return CheckResult.Banned;
                 }
                 await DeleteAndReportMessage(message, $"{reason}{llmScore}{Environment.NewLine}{spamCheck.Reason}", stoppingToken);
-                return CheckResult.NoMoreAction;
+                return CheckResult.Deleted;
             }
             await DeleteAndReportMessage(message, reason, stoppingToken);
-            return CheckResult.NoMoreAction;
+            return CheckResult.Deleted;
         }
 
         if (_config.LlmEnabled(chat.Id) && message.From != null)
         {
-            var spamCheck = luna == null ? await _aiChecks.GetSpamProbability(message) : await luna;
+            var spamCheck = await AskLlm(luna);
             if (spamCheck.Probability >= Consts.LlmLowProbability)
             {
                 var reason = $"LLM думает что это спам {spamCheck.Probability * 100}%{Environment.NewLine}{spamCheck.Reason}";
@@ -610,7 +712,7 @@ internal class MessageProcessor
                 if (spamCheck.Probability >= Consts.LlmHighProbability && !_config.MarketologsChats.Contains(chat.Id))
                 {
                     await DeleteAndReportMessage(message, reason, stoppingToken);
-                    return CheckResult.NoMoreAction;
+                    return CheckResult.Deleted;
                 }
                 await DontDeleteButReportMessage(message, reason, stoppingToken);
                 return CheckResult.Suspicious;
@@ -619,10 +721,10 @@ internal class MessageProcessor
         if (lowConfidenceHam && !datasetReviewStarted)
             await ForwardLowConfidenceHam(message, user, score, stoppingToken);
 
-        if (SimpleFilters.HasOnlyHelloWord(text))
+        if (signals.OnlyHello)
         {
             await DeleteAndReportMessage(message, "в этом сообщении написано привет и больше ничего, обычно это спамер", stoppingToken);
-            return CheckResult.NoMoreAction;
+            return CheckResult.Deleted;
         }
 
         _logger.LogDebug("Classifier thinks its ham, score {Score}", score);
@@ -667,8 +769,7 @@ internal class MessageProcessor
             }
         }
 
-        // rawText, not text: a quoted reply carries someone else's typography
-        if (SimpleFilters.HasEmDash(rawText))
+        if (signals.EmDash)
         {
             await DontDeleteButReportMessage(
                 message,
@@ -822,10 +923,10 @@ internal class MessageProcessor
         }
 
         if (confirmed || stoppingToken.IsCancellationRequested)
-            return CheckResult.NoMoreAction;
+            return CheckResult.Challenged;
 
         await DeleteAndReportMessage(message, timeoutReason, stoppingToken);
-        return CheckResult.NoMoreAction;
+        return CheckResult.Deleted;
     }
 
     private async Task<string?> GetStickerSetTitle(string setName, CancellationToken stoppingToken)
@@ -863,12 +964,12 @@ internal class MessageProcessor
         if (MyRegexes.CryptoPrivatkiBio().IsMatch(bio))
         {
             await AutoBan(message, "крипто-приватки в описании профиля", stoppingToken);
-            return (CheckResult.NoMoreAction, userChat);
+            return (CheckResult.Banned, userChat);
         }
         if (MyRegexes.BlacklistedBioMention().IsMatch(bio))
         {
             await AutoBan(message, "запрещённое упоминание в описании профиля", stoppingToken);
-            return (CheckResult.NoMoreAction, userChat);
+            return (CheckResult.Banned, userChat);
         }
         var invites = await _invitePreviews.GetFromBio(bio, stoppingToken);
         var inviteResult = _bioInviteTracker.Observe(message, bio, invites);
@@ -933,7 +1034,7 @@ internal class MessageProcessor
         if (profile.Review is { Confirmed: true } review)
         {
             await AutoBan(message, review.Reason, stoppingToken);
-            return CheckResult.NoMoreAction;
+            return CheckResult.Banned;
         }
         var (attention, photo, bio) = profile;
         _logger.LogDebug("GetAttentionBaitProbability, result = {@Prob}", attention);
@@ -1044,6 +1145,8 @@ internal class MessageProcessor
                 replyParameters: replyParams,
                 cancellationToken: stoppingToken
             );
+            if (!delete)
+                LogAction("Report", message, $"профиль. {msg}");
             await _hybridCache.SetAsync(
                 reportCacheKey,
                 false,
@@ -1081,6 +1184,7 @@ internal class MessageProcessor
                 cancellationToken: stoppingToken
             );
             await _bot.DeleteMessage(chat, message.Id, cancellationToken: stoppingToken);
+            LogAction("Delete", message, $"профиль. {msg}");
             await _bot.RestrictChatMember(
                 chat,
                 user.Id,
@@ -1088,7 +1192,7 @@ internal class MessageProcessor
                 untilDate: DateTime.UtcNow.AddMinutes(10),
                 cancellationToken: stoppingToken
             );
-            return CheckResult.NoMoreAction;
+            return CheckResult.Deleted;
         }
 
         return CheckResult.Suspicious;
@@ -1195,6 +1299,7 @@ internal class MessageProcessor
             replyParameters: forward,
             cancellationToken: stoppingToken
         );
+        LogAction("Report", message, reason);
 
         var warning = await _bot.SendMessage(
             chat.Id,
@@ -1233,15 +1338,28 @@ internal class MessageProcessor
     internal static bool ShouldAutoBanMlSpam(float score, double llmProbability) =>
         llmProbability >= Consts.LlmHighProbability || (score > 1f && llmProbability >= 0.85);
 
+    /// <summary>Call it once the action has succeeded: the line is a record of what happened, not of an intention.</summary>
+    private void LogAction(string action, Message message, string reason) =>
+        _logger.LogModeration(
+            action,
+            message.Chat.Id,
+            message.Chat.Title,
+            // a message on behalf of a channel comes From a Telegram service account shared by all channels
+            message.SenderChat?.Id
+                ?? message.From!.Id,
+            message.SenderChat?.Title ?? Utils.FullName(message.From!),
+            message.MessageId,
+            reason
+        );
+
     private async Task AutoBan(Message message, string reason, CancellationToken stoppingToken)
     {
         var user = message.From!;
         var fullName = Utils.FullName(user);
         var chat = message.Chat;
-        _logger.LogDebug("Autoban. Chat: {Chat} {Id} User: {User}", chat.Title, chat.Id, fullName);
-        var admChat = _config.GetAdminChat(chat.Id);
         if (_config.NonFreeChat(chat.Id))
         {
+            var admChat = _config.GetAdminChat(chat.Id);
             var forward = await _bot.ForwardMessage(admChat, chat.Id, message.MessageId, cancellationToken: stoppingToken);
             await _bot.SendMessage(
                 admChat,
@@ -1265,6 +1383,7 @@ internal class MessageProcessor
         try
         {
             await _bot.BanChatMember(chat, user.Id, revokeMessages: false, cancellationToken: stoppingToken);
+            LogAction("Autoban", message, reason);
         }
         catch (ApiRequestException e)
         {
@@ -1410,6 +1529,7 @@ internal class MessageProcessor
             stats.KnownBadMessage++;
             await _bot.DeleteMessage(chat, message.MessageId, stoppingToken);
             await _bot.BanChatMember(chat.Id, user.Id, cancellationToken: stoppingToken);
+            LogAction("Autoban", message, "сообщение из списка авто-бана");
         }
         catch (Exception e)
         {
@@ -1444,6 +1564,9 @@ internal class MessageProcessor
             }
             case ChatMemberStatus.Kicked or ChatMemberStatus.Restricted:
                 StopWatchingNewcomer(key);
+                // A restricted user who leaves or rejoins stays Restricted, and the update comes from the user, not from an admin
+                if (chatMember.From.Id == newChatMember.User.Id)
+                    break;
                 if (!_config.NonFreeChat(chatMember.Chat.Id))
                     break;
 
@@ -1483,7 +1606,6 @@ internal class MessageProcessor
 
     private async Task DontDeleteButReportMessage(Message message, string? reason = null, CancellationToken stoppingToken = default)
     {
-        _logger.LogDebug("DontDeleteButReportMessage");
         if (!_config.NonFreeChat(message.Chat.Id))
             return;
         var fromChat = message.SenderChat;
@@ -1512,6 +1634,7 @@ internal class MessageProcessor
             ),
             cancellationToken: stoppingToken
         );
+        LogAction("Report", message, msg);
     }
 
     private async Task DontDeleteButReportMessageWithApprove(
@@ -1521,7 +1644,6 @@ internal class MessageProcessor
         CancellationToken stoppingToken = default
     )
     {
-        _logger.LogDebug("DontDeleteButReportMessageWithApprove");
         var user = message.From!;
         var admChat = _config.GetAdminChat(message.Chat.Id);
         if (await ForwardUndeletedOrSendAdminFallback(admChat, message, stoppingToken) is not { } forward)
@@ -1546,11 +1668,11 @@ internal class MessageProcessor
             ),
             cancellationToken: stoppingToken
         );
+        LogAction("Report", message, msg);
     }
 
     private async Task DeleteAndReportMessage(Message message, string reason, CancellationToken stoppingToken)
     {
-        _logger.LogDebug("DeleteAndReportMessage");
         var admChat = _config.GetAdminChat(message.Chat.Id);
 
         var user = message.From!;
@@ -1591,6 +1713,7 @@ internal class MessageProcessor
         try
         {
             await _bot.DeleteMessage(message.Chat.Id, message.MessageId, cancellationToken: stoppingToken);
+            LogAction("Delete", message, reason);
             await _bot.RestrictChatMember(
                 message.Chat.Id,
                 user!.Id,

@@ -6,9 +6,13 @@ Single short lowercase line, imperative/descriptive (e.g. `nag for delete rights
 
 ## Code map
 
-`ClubDoorman/MessageProcessor.cs` is ~1700 lines: `grep -n` a symbol below and read only that method.
+`ClubDoorman/MessageProcessor.cs` is ~1800 lines: `grep -n` a symbol below and read only that method.
 
-- Moderation pipeline: `MessageProcessor.HandleUpdate` routes reactions, callbacks, joins and admin-chat messages; `CheckMessageContent` runs filters, the ML classifier and the LLM on each message.
+- Moderation pipeline: `MessageProcessor.HandleUpdate` routes reactions, callbacks, joins and admin-chat messages; `CheckMessageContent` collects the signals of a message and `CheckText` runs filters, the ML classifier and the LLM on its text.
+- Penalty points (баллы, теневой режим): `MessageScore.From` scores the message text, `ScoreThresholds` maps points to a verdict per chat kind, and `MessageProcessor.LogScore` logs "Message scored" next to the verdict that was applied; the points decide nothing yet.
+  The profile is judged by its own rules in `MessageProcessor.CheckBioAndProfile` and never adds to or discounts the message points; the strictest of the two wins.
+- Moderation log: every ban, deletion and report decided by the checks goes through `ModerationLog.LogModeration` at Information; filter by `Action` (`Autoban`, `Delete`, `Report`).
+  Banlist bans, admin button bans and restores have their own Information lines.
 - Paid vs free chat (платный / бесплатный чат): `Config.NonFreeChat` is true for chats in `DOORMAN_ADMIN_CHAT_MAP`, or for every chat when the map is empty; free chats get LLM warnings from `MessageProcessor.FreeChatLlmChecks` instead of admin reports.
 - Report actions (users say "dontdelete", "deletedontreport", "autoban"): `MessageProcessor.DontDeleteButReportMessage` ("Сообщение НЕ удалено") and `DontDeleteButReportMessageWithApprove`, `DeleteAndReportMessage` ("Сообщение УДАЛЕНО", 10-minute read-only, restore button), `AutoBan` ("Авто-бан").
   In a free chat `DontDeleteButReportMessage` does nothing and `DeleteAndReportMessage` deletes without a report.
@@ -19,8 +23,8 @@ Single short lowercase line, imperative/descriptive (e.g. `nag for delete rights
   Luna is the paid OpenRouter model `AiChecks.PaidModel`; Jev is `JevChecks`.
 - Manual dataset suggestion ("Хорошая идея - добавить сообщение в датасет", "Возможно стоит добавить в ham"): every such branch passes its forwarder as `onNoConsensus`, and calls it directly when the review did not start, so admins are asked only when the consensus abstains.
   - `ForwardApprovedUserHam`: trusted (approved) user whom ML calls spam, in `HandleUpdate`.
-  - `ForwardManualDatasetReview`: low-confidence ham in `CheckMessageContent`; picks `ForwardLowConfidenceHam` or `ForwardHighConfidenceLlmSpam` from Luna's verdict.
-  - `ForwardHighConfidenceLlmSpam`: confident Luna spam below the review band, passed to `RunDatasetReview` in `CheckMessageContent`.
+  - `ForwardManualDatasetReview`: low-confidence ham in `CheckText`; picks `ForwardLowConfidenceHam` or `ForwardHighConfidenceLlmSpam` from Luna's verdict.
+  - `ForwardHighConfidenceLlmSpam`: confident Luna spam below the review band, passed to `RunDatasetReview` in `CheckText`.
 - Greeting deletion ("привет и больше ничего"): `SimpleFilters.HasOnlyHelloWord`, beside the stop-word, emoji and lookalike-letter filters.
 - Profile checks (bio, эротика, полиция нравов): `MessageProcessor.CheckUserProfile` and `MessageProcessor.CheckUserBio`.
 - End-to-end moderation tests: the private `Fixture.Create(...)` in `ClubDoorman.Test/MessageProcessorMlOverrideTests.cs` fakes Telegram, Luna and Jev HTTP over in-memory SQLite and drives `HandleUpdate` or `CheckMessageContent`; add tests to that file and extend `Create` parameters.

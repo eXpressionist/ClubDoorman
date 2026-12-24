@@ -1,5 +1,4 @@
 using System.Text.Json;
-using Microsoft.Extensions.Caching.Hybrid;
 using Microsoft.Extensions.DependencyInjection;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
@@ -29,7 +28,7 @@ public sealed partial class MessageProcessorMlOverrideTests
             linkedChatId: isDiscussionChat ? -1002222222222 : null
         );
 
-        await fixture.Join(PaidChat);
+        await fixture.JoinForCaptcha(PaidChat);
 
         var messages = fixture.Requests.Where(x => x.Method == "sendMessage").ToArray();
         using (Assert.EnterMultipleScope())
@@ -71,7 +70,7 @@ public sealed partial class MessageProcessorMlOverrideTests
             linkedChatId: -1002222222222
         );
 
-        await fixture.Join(PaidChat, approved: true);
+        await fixture.JoinForCaptcha(PaidChat, approved: true);
 
         using (Assert.EnterMultipleScope())
         {
@@ -113,36 +112,15 @@ public sealed partial class MessageProcessorMlOverrideTests
 
         public bool IsCaptchaNeeded(long chatId) => _services.GetRequiredService<CaptchaManager>().IsCaptchaNeeded(chatId, _user);
 
-        public async Task Join(long chatId, bool approved = false)
+        public async Task JoinForCaptcha(long chatId, bool approved = false)
         {
-            await _services.GetRequiredService<HybridCache>().SetAsync($"user:banned:{_user.Id}", false);
             if (approved)
                 await _services.GetRequiredService<UserManager>().Approve(_user.Id);
 
             using var stopping = new CancellationTokenSource();
             try
             {
-                await _services
-                    .GetRequiredService<MessageProcessor>()
-                    .HandleUpdate(
-                        new Update
-                        {
-                            ChatMember = new ChatMemberUpdated
-                            {
-                                Chat = new Chat
-                                {
-                                    Id = chatId,
-                                    Type = ChatType.Supergroup,
-                                    Title = "Joined chat",
-                                },
-                                From = _user,
-                                Date = DateTime.UtcNow,
-                                OldChatMember = new ChatMemberLeft { User = _user },
-                                NewChatMember = new ChatMemberMember { User = _user },
-                            },
-                        },
-                        stopping.Token
-                    );
+                await Join(chatId, inBanlist: false, cancellationToken: stopping.Token);
             }
             finally
             {
