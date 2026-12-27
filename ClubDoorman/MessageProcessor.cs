@@ -782,6 +782,10 @@ internal class MessageProcessor
         return CheckResult.Pass;
     }
 
+    /// <summary>
+    /// Admins are asked to label a message by hand only when the models abstain: pass that request as <paramref name="onNoConsensus"/>,
+    /// and send it yourself when the review was not started.
+    /// </summary>
     private (Task<AiChecks.SpamProbability>? Luna, bool Started) StartDatasetReview(
         Message message,
         float score,
@@ -1042,7 +1046,7 @@ internal class MessageProcessor
         var money = attention.GamblingProbability >= Consts.LlmLowProbability;
         var nonHuman = attention.NonPersonProbability >= Consts.LlmLowProbability;
         var selfPromo = attention.SelfPromotionProbability >= Consts.LlmLowProbability;
-        if (!erotic && !money && !nonHuman && !selfPromo)
+        if (!erotic && !money && !nonHuman && !selfPromo && !profile.HasSmallChannel)
             return CheckResult.Pass;
 
         ReplyParameters? replyParams = null;
@@ -1119,6 +1123,9 @@ internal class MessageProcessor
         if (attention.SelfPromotionProbability >= Consts.LlmLowProbability)
             msg +=
                 $"{Environment.NewLine}Вероятность что этот профиль имеет элементы само-продвижения (включая невинные, типа личного блога): {attention.SelfPromotionProbability * 100} %";
+        if (profile.HasSmallChannel)
+            msg +=
+                $"{Environment.NewLine}Привязан канал с малым количеством подписчиков - может быть только что создан, но может быть и спамер";
         msg = $"{msg}{Environment.NewLine}{attention.Reason}";
 
         string? restoreKey = null;
