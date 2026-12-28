@@ -13,7 +13,6 @@ using Microsoft.ML;
 using Telegram.Bot;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
-using tryAGI.OpenAI;
 using Message = Telegram.Bot.Types.Message;
 using User = Telegram.Bot.Types.User;
 
@@ -1195,7 +1194,6 @@ public sealed partial class MessageProcessorMlOverrideTests
         private readonly ServiceProvider _services;
         private readonly HttpClient _telegramHttp;
         private readonly HttpClient _llmHttp;
-        private readonly OpenAiClient _api;
         private readonly HttpClient _jevHttp;
         private bool _reviewStarted;
         private readonly float _score;
@@ -1213,7 +1211,6 @@ public sealed partial class MessageProcessorMlOverrideTests
             ServiceProvider services,
             HttpClient telegramHttp,
             HttpClient llmHttp,
-            OpenAiClient api,
             ConcurrentQueue<(string Method, string Body)> requests,
             ConcurrentQueue<string> llmRequests,
             ConcurrentQueue<string> jevRequests,
@@ -1228,7 +1225,6 @@ public sealed partial class MessageProcessorMlOverrideTests
             _services = services;
             _telegramHttp = telegramHttp;
             _llmHttp = llmHttp;
-            _api = api;
             Requests = requests;
             LlmRequests = llmRequests;
             _score = score;
@@ -1400,8 +1396,7 @@ public sealed partial class MessageProcessorMlOverrideTests
                     }
                 )
             );
-            var api = new OpenAiClient("sk-test", llmHttp, baseUri: new Uri("https://llm.test/v1"));
-            api.Options.Retry = new AutoSDKRetryOptions { MaxAttempts = 1 };
+            var api = new ChatCompletionClient(llmHttp, new Uri("https://llm.test/v1"), "sk-test");
             var jevHttp = new HttpClient(
                 new Handler(
                     async (request, ct) =>
@@ -1483,7 +1478,6 @@ public sealed partial class MessageProcessorMlOverrideTests
                 serviceProvider,
                 telegramHttp,
                 llmHttp,
-                api,
                 requests,
                 llmRequests,
                 jevRequests,
@@ -1814,7 +1808,6 @@ public sealed partial class MessageProcessorMlOverrideTests
             finally
             {
                 _services.Dispose();
-                _api.Dispose();
                 _llmHttp.Dispose();
                 _jevHttp.Dispose();
                 _telegramHttp.Dispose();
